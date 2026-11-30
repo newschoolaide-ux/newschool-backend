@@ -916,6 +916,72 @@ async def link_stats(key: str):
         t[r["plat"]] += r["n"]; t["total"] += r["n"]
     return {"par_source": total, "par_jour": sorted([{"jour": r["day"], "source": r["src"], "tel": r["plat"], "clics": r["n"]} for r in rows], key=lambda x: x["jour"], reverse=True)[:60]}
 
+@app.get("/api/admin/funnel")
+async def funnel_stats(key: str, weeks: int = 8):
+    """Entonnoir d'activation, lecture seule : inscrits → notifs/position → rejoint/créé une School.
+    Même clé que les campagnes (CAMPAIGN_KEY). Aucune donnée personnelle, seulement des comptes."""
+    if not CAMPAIGN_KEY or not hmac.compare_digest(key, CAMPAIGN_KEY):
+        raise HTTPException(status_code=403, detail="Clé invalide")
+    weeks = max(1, min(weeks, 26))
+    now = datetime.utcnow()
+    users = await db.users.find({}, {"created_at": 1, "push_token": 1, "last_location": 1,
+                                     "gender": 1, "birth_year": 1}).to_list(20000)
+    events = await db.events.find({}, {"creator_id": 1, "participants": 1, "created_at": 1}).to_list(20000)
+
+    joined_at, created_at = {}, {}   # 1re participation à la School d'un autre / 1re création
+    for e in events:
+        t = e.get("created_at") or now
+        c = e.get("creator_id")
+        if c is not None:
+            created_at[c] = min(created_at.get(c, t), t)
+        for uid in e.get("participants", []):
+            if uid != c:
+                joined_at[uid] = min(joined_at.get(uid, t), t)
+
+    def pct(n, d):
+        return round(100 * n / d, 1) if d else 0.0
+
+    def summary(us):
+        ids = [u["_id"] for u in us]
+        n = len(ids)
+        joined = sum(1 for i in ids if i in joined_at)
+        created = sum(1 for i in ids if i in created_at)
+        active = sum(1 for i in ids if i in joined_at or i in created_at)
+        return {
+            "inscrits": n,
+            "notifs_activees_pct": pct(sum(1 for u in us if u.get("push_token")), n),
+            "position_partagee_pct": pct(sum(1 for u in us if u.get("last_location")), n),
+            "profil_complet_pct": pct(sum(1 for u in us if u.get("gender") and u.get("birth_year")), n),
+            "a_rejoint_une_school_pct": pct(joined, n),
+            "a_cree_une_school_pct": pct(created, n),
+            "actifs_pct": pct(active, n),
+            "jamais_actifs": n - active,
+        }
+
+    par_semaine = []
+    for w in range(weeks):
+        start = now - timedelta(days=7 * (w + 1))
+        end = now - timedelta(days=7 * w)
+        cohort = [u for u in users if u.get("created_at") and start <= u["created_at"] < end]
+        week_events = [e for e in events if e.get("created_at") and start <= e["created_at"] < end]
+        avec_invites = [e for e in week_events if len([p for p in e.get("participants", []) if p != e.get("creator_id")]) > 0]
+        ligne = {"semaine_du": start.strftime("%Y-%m-%d"), **summary(cohort),
+                 "schools_creees": len(week_events),
+                 "schools_avec_au_moins_1_participant_pct": pct(len(avec_invites), len(week_events)),
+                 "participants_moyens_par_school": round(sum(len(e.get("participants", [])) for e in week_events) / len(week_events), 1) if week_events else 0}
+        # Activation à 7 jours : la cohorte a-t-elle rejoint ou créé une School dans sa 1re semaine ?
+        act7 = sum(1 for u in cohort if any(d.get(u["_id"]) and d[u["_id"]] - u["created_at"] <= timedelta(days=7)
+                                           for d in (joined_at, created_at)))
+        ligne["actifs_sous_7_jours_pct"] = pct(act7, len(cohort))
+        par_semaine.append(ligne)
+
+    return {
+        "genere_le": now.isoformat() + "Z",
+        "global": {**summary(users), "schools_total": len(events)},
+        "par_semaine": par_semaine,
+        "lecture": "a_rejoint = participant d'une School créée par quelqu'un d'autre ; actifs = a rejoint OU créé.",
+    }
+
 SUPPORT_TEXT = {
     "fr": {
         "title": "New School · Aide et contact",
@@ -1539,6 +1605,29 @@ async def update_profile(data: ProfileUpdate, current_user: dict = Depends(get_c
     
     return {"message": "Profile updated successfully"}
 
+# ---------- Limite des notifs « nouvelle School près de toi » ----------
+# Sans limite, quand beaucoup de Schools sont créées, les mêmes personnes reçoivent
+# des dizaines de notifs et finissent par les couper. On en garde 3 par jour et par personne,
+# et on prévient jusqu'à 100 personnes par School (parmi les 300 plus proches).
+NEARBY_PUSH_MAX_PER_DAY = 3
+NEARBY_PUSH_MAX_RECIPIENTS = 100
+NEARBY_PUSH_CANDIDATES = 300
+
+async def take_nearby_push_slot(user_id) -> bool:
+    """Réserve une notif « nouvelle School » pour aujourd'hui (heure de Paris). False si la limite est atteinte."""
+    today = datetime.now(ZoneInfo("Europe/Paris")).strftime("%Y-%m-%d")
+    res = await db.users.update_one(
+        {"_id": user_id, "nearby_push_day": {"$ne": today}},
+        {"$set": {"nearby_push_day": today, "nearby_push_count": 1}},
+    )
+    if res.modified_count == 1:
+        return True
+    res = await db.users.update_one(
+        {"_id": user_id, "nearby_push_day": today, "nearby_push_count": {"$lt": NEARBY_PUSH_MAX_PER_DAY}},
+        {"$inc": {"nearby_push_count": 1}},
+    )
+    return res.modified_count == 1
+
 @app.post("/api/events")
 async def create_event(event: EventCreate, current_user: dict = Depends(get_current_user)):
     event_id = generate_event_id()
@@ -1594,9 +1683,16 @@ async def create_event(event: EventCreate, current_user: dict = Depends(get_curr
             },
             "push_token": {"$exists": True, "$ne": None},
             "_id": {"$nin": [current_user["_id"], *already]}  # Pas le créateur ni ses abonnés déjà prévenus
-        }).to_list(100)
+        }).to_list(NEARBY_PUSH_CANDIDATES)
         
+        sent_nearby = 0
         for user in nearby_users:
+            if sent_nearby >= NEARBY_PUSH_MAX_RECIPIENTS:
+                break
+            # Pas plus de NEARBY_PUSH_MAX_PER_DAY notifs « nouvelle School » par personne et par jour
+            if not await take_nearby_push_slot(user["_id"]):
+                continue
+            sent_nearby += 1
             await send_push_notification(
                 user["push_token"],
                 T(user, "Nouvelle New School près de vous ! 📍", "New School near you! 📍"),
