@@ -192,8 +192,43 @@ async def compact_existing_photos():
     except Exception as e:
         logger.error(f"Compression des photos interrompue : {e}")
 
+# ---------- Position des membres (pour « Nouvelle School près de vous ») ----------
+# L'app n'envoyait jamais la position des membres : last_location était vide pour tout le monde,
+# donc la notif « Nouvelle School près de vous » ne partait vers personne.
+# On garde maintenant la dernière position connue (envoyée par l'app, ou lieu de la dernière
+# School créée ou rejointe) et on rattrape au démarrage ceux qui ont déjà participé.
+
+async def remember_user_location(user_id, location: Optional[dict]):
+    """Enregistre un point GeoJSON comme dernière position connue du membre."""
+    if not location or location.get("type") != "Point":
+        return
+    await db.users.update_one(
+        {"_id": user_id},
+        {"$set": {"last_location": {"type": "Point", "coordinates": location["coordinates"]},
+                  "location_updated_at": datetime.utcnow()}},
+    )
+
+async def setup_user_locations():
+    try:
+        await db.users.create_index([("last_location", "2dsphere")])
+    except Exception as e:
+        logger.error(f"Index géographique des membres impossible : {e}")
+        return
+    try:
+        fixed = 0
+        async for u in db.users.find({"last_location": {"$exists": False}}, {"_id": 1}):
+            ev = await db.events.find_one({"participants": u["_id"], "location.type": "Point"},
+                                          {"location": 1}, sort=[("created_at", -1)])
+            if ev:
+                await remember_user_location(u["_id"], ev["location"])
+                fixed += 1
+        logger.info(f"Positions rattrapées depuis les Schools : {fixed}")
+    except Exception as e:
+        logger.error(f"Rattrapage des positions interrompu : {e}")
+
 @app.on_event("startup")
 async def start_photo_compaction():
+    asyncio.create_task(setup_user_locations())
     asyncio.create_task(compact_existing_photos())
     asyncio.create_task(reminder_loop())
     asyncio.create_task(clean_languages())
@@ -1670,6 +1705,7 @@ async def create_event(event: EventCreate, current_user: dict = Depends(get_curr
         "created_at": datetime.utcnow()
     }
     await db.events.insert_one(event_doc)
+    await remember_user_location(current_user["_id"], event_doc["location"])
     
     # 🔔 Ceux qui suivent le créateur, puis les gens autour (sans doublon)
     already = await notify_followers(current_user, event_doc, joined=False)
@@ -1988,6 +2024,7 @@ async def join_event(event_id: str, current_user: dict = Depends(get_current_use
             raise HTTPException(status_code=403, detail="This event is for men only")
     
     await db.events.update_one({"_id": event_id}, {"$push": {"participants": current_user["_id"]}})
+    await remember_user_location(current_user["_id"], event.get("location"))
     
     # Send push notification to event creator
     creator = await db.users.find_one({"_id": event["creator_id"]})
